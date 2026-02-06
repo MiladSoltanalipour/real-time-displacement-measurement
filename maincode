@@ -1,0 +1,177 @@
+clear
+clc
+
+%% CAMERA SELECTION
+camList = webcamlist;
+disp('Available cameras:');
+for i = 1:length(camList)
+    fprintf('%d: %s\n', i, camList{i});
+end
+camIdx = input('Select camera number: ');
+cam = webcam(camIdx);
+
+%% WARM-UP WITH BUTTON
+hWarmFig = figure('Name','Live camera - warming up','NumberTitle','off');
+stopWarm = false;
+uibutton(hWarmFig,'push','Text','Warm-up done',...
+    'Position',[20 20 120 30],...
+    'ButtonPushedFcn', @(~,~) assignin('base','stopWarm',true));
+
+while ishandle(hWarmFig) && ~stopWarm
+    frame = snapshot(cam);
+    imshow(frame);
+    title('Camera warming up...')
+    drawnow
+    if evalin('base','exist(''stopWarm'',''var'') && stopWarm')
+        break;
+    end
+end
+close(hWarmFig);
+
+%% CALIBRATION
+frame = snapshot(cam);
+figure('Name','Calibration','NumberTitle','off');
+imshow(frame);
+title('Pick FIRST point');
+[x1,y1] = ginput(1); hold on
+plot(x1,y1,'rs','MarkerSize',8,'LineWidth',2)
+
+title('Pick SECOND point (same height)');
+[x2,~] = ginput(1); y2 = y1;
+plot(x2,y2,'rs','MarkerSize',8,'LineWidth',2)
+line([x1 x2],[y1 y2],'Color','yellow','LineWidth',2)
+
+distance_mm = input('Enter real distance (mm): ');
+scale = distance_mm / abs(x2-x1);
+
+%% POINT SELECTION
+numPoints = input('How many points to track? ');
+points = zeros(numPoints,2);
+initialPoints = zeros(numPoints,2);
+templates = cell(numPoints,1);
+
+figure('Name','Pick Points','NumberTitle','off');
+imshow(frame); hold on
+for i = 1:numPoints
+    title(['Pick point ',num2str(i)]);
+    [xp,yp] = ginput(1);
+    points(i,:) = [xp yp];
+    initialPoints(i,:) = [xp yp];
+    plot(xp,yp,'rs','MarkerSize',8,'LineWidth',2)
+
+    t = 20;
+    templates{i} = rgb2gray(frame(round(yp-t/2):round(yp+t/2), ...
+                                   round(xp-t/2):round(xp+t/2), :));
+end
+hold off
+
+%% TRACKERS
+trackers = cell(numPoints,1);
+for i = 1:numPoints
+    trackers{i} = vision.PointTracker('MaxBidirectionalError',2);
+    initialize(trackers{i},points(i,:),frame);
+end
+
+%% MAIN FIGURE
+hFig = figure('Name','Tracking','NumberTitle','off','Position',[100 100 1300 750]);
+
+% Video
+hAxVideo = axes(hFig,'Position',[0.05 0.32 0.45 0.63]);
+imshow(frame,'Parent',hAxVideo); hold(hAxVideo,'on');
+
+% Monitor panel
+hPanel = uipanel(hFig,'Title','Real-time displacement (mm)',...
+    'Position',[0.05 0.05 0.45 0.22],'FontSize',12);
+
+hText = gobjects(numPoints,1);
+for i = 1:numPoints
+    hText(i) = uicontrol(hPanel,'Style','text',...
+        'Units','normalized',...
+        'Position',[0.05 1-i*(0.9/numPoints) 0.9 0.9/numPoints],...
+        'FontSize',18,...
+        'HorizontalAlignment','left',...
+        'String',['P',num2str(i),'  X = 0.0 mm   Y = 0.0 mm']);
+end
+
+% Plots
+hAxTop = axes(hFig,'Position',[0.55 0.55 0.4 0.4]); grid on; hold on
+xlabel('Time (frames)'); ylabel('X / Y (mm)');
+
+hAxBottom = axes(hFig,'Position',[0.55 0.05 0.4 0.4]); grid on; hold on
+xlabel('X (mm)'); ylabel('Y (mm)');
+
+stopFlag = false;
+uibutton(hFig,'push','Text','Stop Tracking',...
+    'Position',[200 20 140 30],...
+    'ButtonPushedFcn', @(~,~) assignin('base','stopFlag',true));
+
+%% DATA
+maxFrames = 20000;
+xData = nan(maxFrames,numPoints);
+yData = nan(maxFrames,numPoints);
+frameCount = 0;
+
+%% LOOP
+while ishandle(hFig)
+    if evalin('base','exist(''stopFlag'',''var'') && stopFlag')
+        break;
+    end
+
+    frameCount = frameCount + 1;
+    frame = snapshot(cam);
+    gray = rgb2gray(frame);
+
+    imshow(frame,'Parent',hAxVideo); hold(hAxVideo,'on');
+    plot(hAxVideo,initialPoints(:,1),initialPoints(:,2),'g+','LineWidth',2)
+
+    for i = 1:numPoints
+        [p,ok] = trackers{i}(frame);
+        if ~ok
+            c = normxcorr2(templates{i},gray);
+            [~,idx] = max(c(:));
+            [yy,xx] = ind2sub(size(c),idx);
+            p = [xx yy];
+            release(trackers{i});
+            initialize(trackers{i},p,frame);
+        end
+
+        x_mm = (p(1)-initialPoints(i,1))*scale;
+        y_mm = -(p(2)-initialPoints(i,2))*scale;
+
+        xData(frameCount,i) = x_mm;
+        yData(frameCount,i) = y_mm;
+
+        plot(hAxVideo,p(1),p(2),'rs','MarkerSize',8,'LineWidth',2)
+
+        % Update monitor text
+        set(hText(i),'String',sprintf('P%d   X = %+6.1f mm    Y = %+6.1f mm',i,x_mm,y_mm));
+    end
+    hold(hAxVideo,'off');
+
+    cla(hAxTop)
+    for i = 1:numPoints
+        plot(hAxTop,1:frameCount,xData(1:frameCount,i),'LineWidth',2)
+        plot(hAxTop,1:frameCount,yData(1:frameCount,i),'LineWidth',2)
+    end
+
+    cla(hAxBottom)
+    for i = 1:numPoints
+        plot(hAxBottom,xData(1:frameCount,i),yData(1:frameCount,i),'LineWidth',2)
+    end
+
+    drawnow
+end
+
+%% SAVE EXCEL
+[file,path] = uiputfile('tracking_data.xlsx','Save tracking data');
+if ischar(file)
+    T = table((1:frameCount)','VariableNames',{'Frame'});
+    for i = 1:numPoints
+        T.(['P',num2str(i),'_X_mm']) = xData(1:frameCount,i);
+        T.(['P',num2str(i),'_Y_mm']) = yData(1:frameCount,i);
+    end
+    writetable(T,fullfile(path,file));
+end
+
+clear cam
+disp('Done.');
